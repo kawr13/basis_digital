@@ -932,12 +932,14 @@ await restoreScroll();
     return {
       berth: el.closest("[data-berth-block]")?.dataset.berthBlock,
       border: cs.borderTopStyle,
+      hatch: cs.backgroundImage.includes("repeating"),
       h: Math.round(el.getBoundingClientRect().height),
+      bg: cs.backgroundImage.slice(0, 40),
       title: el.getAttribute("title"),
     };
   }, String(long.id));
-  ok(!!band && band.berth === sB.code && band.border === "dashed",
-     `на плане чужой корпус заштрихован в блоке соседа ${sB.code}: ${JSON.stringify(band)}`);
+  ok(!!band && band.berth === sB.code && band.border !== "dashed" && !band.hatch,
+     `чужой корпус в блоке соседа ${sB.code} — сплошной, без штриховки и пунктира: ${JSON.stringify(band)}`);
   ok(!!band && band.h >= 24, `высота полосы = 30 м стенки соседа (${band?.h}px)`);
 
   await page.locator(`[data-berth-block="${sA.code}"] [data-vp-bar]`).filter({ hasText: SPILL_SHIP }).first().click();
@@ -1104,8 +1106,9 @@ await restoreScroll();
   }, [String(sC.id), String(cascade.id), 100]);
   ok(thirdBand === "0–90 м", `на плане 90 м корпуса доехали до третьего причала: ${thirdBand}`);
   // Полоса живёт в своём блоке. Метры за его краем принадлежат другим причалам и
-  // показаны там штриховкой — рисовать их ещё и полосой поверх чужого блока значит
-  // рисовать один борт дважды (и воевать с полосой того, кто стоит по-настоящему).
+  // показаны там куском корпуса того же цвета — рисовать их ещё и полосой поверх
+  // чужого блока значит рисовать один борт дважды (и воевать с полосой того, кто
+  // стоит по-настоящему).
   const inside = await page.evaluate(([code, pid]) => {
     const blk = document.querySelector(`[data-berth-block="${code}"]`);
     const bar = blk?.querySelector(`[data-vp-bar="${pid}"]`);
@@ -1119,7 +1122,7 @@ await restoreScroll();
     .textContent(`[data-berth-block="${sC.code}"] [data-spill-label="${cascade.id}"]`)
     .catch(() => null);
   ok(!!spillLabel && /хвост/.test(spillLabel) && /90 м/.test(spillLabel),
-     `штриховка подписана теми же словами, что печатает лист: «${spillLabel}»`);
+     `кусок корпуса на чужом причале подписан теми же словами, что печатает лист: «${spillLabel}»`);
   await api(`/api/vessels/placements/${cascade.id}`, "DELETE");
 
   await api(`/api/vessels/placements/${dragShip.id}`, "DELETE");

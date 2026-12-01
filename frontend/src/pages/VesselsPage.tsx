@@ -27,9 +27,9 @@ import { resolveVesselRights, roleListLabel, usePublicSettings } from "../settin
 import {
   addDays, addHours, arrowCaption, barColor, barGeometry, barText, cargoColor, chainLinks, chainSteps,
   daysInRange, displayed, foreignSpills, isWeekend, isoLocal, lengthGeometry, lengthLabel, M_PER_CELL,
-  HOUR_MS, PARK_CODE, PALETTE,
+  HOUR_MS, PARK_CODE, PALETTE, UNKNOWN_BERTH_M,
   parseLocal, periodLabel, pxPerHour, rulerMarks, slotLabel, slotsCount, SLOT_HOURS, spillChoices,
-  spillMeters, spillNeighbour, spillSide, textColorOn, timeAtX, ymd,
+  spillHullOffset, spillMeters, spillNeighbour, spillSide, textColorOn, timeAtX, ymd,
 } from "../vessels";
 import { arrowGeometry, arrowLabel, type ArrowAnchor } from "../vesselArrows";
 
@@ -287,6 +287,23 @@ export default function VesselsPage() {
       return next;
     });
 
+  // Размер подписей на полосах: A−/A+ в меню по правой кнопке на судне.
+  // Масштаб уходит в --vp-lfs (index.css: [data-vp-grid] [data-vp-bar]),
+  // значение живёт в браузере — диспетчер один раз подстраивает сетку под зрение.
+  const LABEL_FS_MIN = 9;
+  const LABEL_FS_MAX = 22;
+  const LABEL_FS_DEFAULT = 11;
+  const [labelFs, setLabelFs] = useState(() => {
+    const v = Number(window.localStorage.getItem("vp.labelFs"));
+    return v >= LABEL_FS_MIN && v <= LABEL_FS_MAX ? v : LABEL_FS_DEFAULT;
+  });
+  const bumpLabelFs = (dv: number) =>
+    setLabelFs((s) => {
+      const n = Math.min(LABEL_FS_MAX, Math.max(LABEL_FS_MIN, s + dv));
+      window.localStorage.setItem("vp.labelFs", String(n));
+      return n;
+    });
+
   // Номер запроса + отмена (TASKS2.md п.24, эталон — DrilldownPanel): смена
   // «с»/«по» или пресета во время медленного `/placements` — тот самый
   // сценарий проверки п.24: опоздавший ответ не должен перекрашивать сетку
@@ -345,6 +362,145 @@ export default function VesselsPage() {
       document.removeEventListener("visibilitychange", refresh);
     };
   }, [load]);
+
+  /* ------------------------------ отмена / возврат ------------------------------
+   *
+   * Диспетчер двигает суда руками и ошибается руками же: «передвинул неверно —
+   * вернул, передумал — вернул обратно». Перед каждым сохранённым изменением
+   * хранится снимок всего списка постановок (до 10), история чистится при смене
+   * периода: снимок описывает ровно тот кадр, на котором его сняли.
+   */
+  const HISTORY_MAX = 10;
+  type HistStep = { snap: Placement[]; label: string };
+  const [past, setPast] = useState<HistStep[]>([]);
+  const [future, setFuture] = useState<HistStep[]>([]);
+  // откат — это несколько вызовов подряд; второй Ctrl+Z, проскочивший между
+  // перерисовками, не должен залезть в недоделанный первый
+  const histLock = useRef(false);
+  const snapshotNow = useCallback(
+    () => (plan?.placements ?? []).map((r) => ({ ...r })),
+    [plan],
+  );
+  const pushHistory = useCallback((snap: Placement[], label: string) => {
+    setPast((p) => [...p, { snap, label }].slice(-HISTORY_MAX));
+    setFuture([]);
+  }, []);
+  useEffect(() => {
+    setPast([]);
+    setFuture([]);
+  }, [from, to]);
+
+  /** Постановка из снимка → то, что принимает API. */
+  const placementInput = (p: Placement): PlacementInput => ({
+    berth_id: p.berth_id,
+    lane: p.lane ?? 1,
+    length_m: p.length_m,
+    offset_m: p.offset_m ?? 0,
+    spill_berth_id: p.spill_berth_id ?? null,
+    vessel: p.vessel,
+    volume: p.volume ?? null,
+    cargo: p.cargo ?? null,
+    note: p.note ?? null,
+    color: p.color ?? null,
+    starts_at: p.starts_at,
+    ends_at: p.ends_at,
+    moved_from_id: p.moved_from_id ?? null,
+    at_other_terminal: p.at_other_terminal ?? false,
+  });
+
+  /** Только отличающиеся поля: патч приводит строку к виду снимка. */
+  const placementPatch = (c: Placement, t: Placement): Partial<PlacementInput> => {
+    const a = placementInput(c);
+    const b = placementInput(t);
+    const out: Partial<PlacementInput> = {};
+    for (const k of Object.keys(b) as (keyof PlacementInput)[]) {
+      if (a[k] !== b[k]) (out as Record<string, unknown>)[k] = b[k];
+    }
+    return out;
+  };
+
+  /**
+   * Вернуть план к снимку: удалить появившееся, восстановить пропавшее (копии
+   * перешвартовок — после их оригиналов, чтобы `moved_from_id` на что-то
+   * ссылался), поправить изменённое. Каждый вызов бэкенд сверяет с конфликтами,
+   * поэтому откат честно покажет 409, если освобождённое место уже заняли.
+   */
+  const applySnapshot = async (snap: Placement[], note: string) => {
+    if (histLock.current || !plan) return;
+    histLock.current = true;
+    setBusy(true);
+    try {
+      const cur = plan.placements;
+      const tIds = new Set(snap.map((p) => p.id));
+      const cIds = new Set(cur.map((p) => p.id));
+      for (const p of cur) if (!tIds.has(p.id)) await api.deletePlacement(p.id);
+      const alive = new Set(cIds);
+      const missing = snap.filter((p) => !cIds.has(p.id));
+      while (missing.length) {
+        const i = missing.findIndex((p) => p.moved_from_id == null || alive.has(p.moved_from_id));
+        if (i === -1) throw new Error("цепочка перешвартовок не восстанавливается: оригинал исчез");
+        const [row] = missing.splice(i, 1);
+        const made = await api.createPlacement(placementInput(row));
+        alive.add(made.id);
+      }
+      for (const t of snap) {
+        const c = cur.find((p) => p.id === t.id);
+        if (!c) continue;
+        const patch = placementPatch(c, t);
+        if (Object.keys(patch).length) await api.updatePlacement(t.id, patch);
+      }
+      setError("");
+      setSaved(note);
+      window.setTimeout(() => setSaved(""), 6000);
+      await load();
+    } catch (e) {
+      if (isAbortError(e)) return;
+      await load();
+      setError(errText(e, "Не удалось вернуть план"));
+    } finally {
+      histLock.current = false;
+    }
+  };
+
+  const undo = async () => {
+    const step = past[past.length - 1];
+    if (!step || !plan) return;
+    setPast((p) => p.slice(0, -1));
+    setFuture((f) => [...f, { snap: snapshotNow(), label: step.label }].slice(-HISTORY_MAX));
+    await applySnapshot(step.snap, `отменено: ${step.label}`);
+  };
+
+  const redo = async () => {
+    const step = future[future.length - 1];
+    if (!step || !plan) return;
+    setFuture((f) => f.slice(0, -1));
+    setPast((p) => [...p, { snap: snapshotNow(), label: step.label }].slice(-HISTORY_MAX));
+    await applySnapshot(step.snap, `вернуто: ${step.label}`);
+  };
+
+  // Ctrl+Z / Ctrl+Y (и Ctrl+Shift+Z) — те же ↶/↷ только с клавиатуры; пока
+  // курсор в поле ввода, Ctrl+Z принадлежит полю, а не плану
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!canEdit || histLock.current || busy) return;
+      const t = e.target as HTMLElement | null;
+      if (
+        t &&
+        (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)
+      )
+        return;
+      const k = e.key.toLowerCase();
+      if (!e.ctrlKey && !e.metaKey || e.altKey || (k !== "z" && k !== "y")) return;
+      const back = (k === "z" && !e.shiftKey) || (k === "y" && e.shiftKey);
+      const fwd = (k === "y" && !e.shiftKey) || (k === "z" && e.shiftKey);
+      if (!back && !fwd) return;
+      e.preventDefault();
+      void (back ? undo() : redo());
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canEdit, busy, past, future, plan]);
 
   const days = useMemo(() => daysInRange(from, to), [from, to]);
   const totalSlots = days.length * SLOT_HOURS.length;
@@ -636,6 +792,7 @@ export default function VesselsPage() {
   };
 
   const submit = async () => {
+    const snap = snapshotNow();
     if (!form) return;
     setFormError("");
     const body: PlacementInput = {
@@ -659,6 +816,7 @@ export default function VesselsPage() {
       if (form.id) await api.updatePlacement(form.id, body);
       else await api.createPlacement(body);
       setForm(null);
+      pushHistory(snap, form.id ? `правка «${form.vessel.trim() || "судно"}»` : `постановка «${form.vessel.trim() || "судно"}»`);
       setSaved(form.id ? "постановка обновлена" : "постановка добавлена");
       window.setTimeout(() => setSaved(""), 6000);
       await load();
@@ -867,6 +1025,7 @@ export default function VesselsPage() {
     p: Placement,
     dest: { start: Date; berthId: number; offsetM: number },
   ) => {
+    const snap = snapshotNow();
     const berth = berths.find((b) => b.id === dest.berthId);
     const dur = parseLocal(p.ends_at).getTime() - parseLocal(p.starts_at).getTime();
     const start = dest.start;
@@ -897,6 +1056,7 @@ export default function VesselsPage() {
         spill_berth_id: spill?.id ?? null,
       });
       setError("");
+      pushHistory(snap, `перемещение «${p.vessel}»`);
       const moved = dest.berthId !== p.berth_id ? ` → ${berth?.code}` : "";
       setSaved(`${p.vessel}${moved}: ${start.toLocaleDateString("ru-RU")} · ${offset} м`);
       window.setTimeout(() => setSaved(""), 5000);
@@ -921,6 +1081,7 @@ export default function VesselsPage() {
       start: Date; end: Date;
     },
   ) => {
+    const snap = snapshotNow();
     const berth = berths.find((b) => b.id === dest.berthId);
     if (!berth) return;
     const { start, end } = dest;
@@ -947,6 +1108,7 @@ export default function VesselsPage() {
         moved_from_id: p.id,
       });
       setError("");
+      pushHistory(snap, `перешвартовка «${p.vessel}»`);
       setSaved(`«${p.vessel}» → ${berth.code}: копия со стрелкой, оригинал на месте`);
       window.setTimeout(() => setSaved(""), 6000);
       await load();
@@ -980,6 +1142,7 @@ export default function VesselsPage() {
   /** Окно «Временное перемещение»: копия со стрелкой в выбранную точку и срок. */
   const submitMove = async () => {
     if (!move || !moveForm) return;
+    const snap = snapshotNow();
     const berth = berths.find((b) => b.id === moveForm.berth_id);
     if (!berth) {
       setMoveError("Выберите причал");
@@ -1014,6 +1177,7 @@ export default function VesselsPage() {
       });
       setMove(null);
       setMoveForm(null);
+      pushHistory(snap, `временное перемещение «${move.vessel}»`);
       setSaved(`«${move.vessel}» → ${berth.code}: копия со стрелкой, оригинал на месте`);
       window.setTimeout(() => setSaved(""), 6000);
       await load();
@@ -1146,12 +1310,14 @@ export default function VesselsPage() {
 
   /** Отпустили край — срок уходит на бэкенд; он скажет, если эти часы уже заняты. */
   const endResize = async () => {
+    const snap = snapshotNow();
     const cur = edge;
     setEdge(null);
     if (!cur || !cur.moved) return;
     try {
       await api.updatePlacement(cur.p.id, { starts_at: isoLocal(cur.start), ends_at: isoLocal(cur.end) });
       setError("");
+      pushHistory(snap, `срок «${cur.p.vessel}»`);
       setSaved(`«${cur.p.vessel}»: ${isoLocal(cur.start)} — ${isoLocal(cur.end)}`);
       window.setTimeout(() => setSaved(""), 6000);
       await load();
@@ -1191,8 +1357,10 @@ export default function VesselsPage() {
 
   /** Красная рамка: судно сейчас на другом терминале; без рамки — в проливе. */
   const toggleTerminal = async (p: Placement) => {
+    const snap = snapshotNow();
     try {
       await api.updatePlacement(p.id, { at_other_terminal: !p.at_other_terminal });
+      pushHistory(snap, `отметка терминала «${p.vessel}»`);
       setDetail((d) => (d && d.id === p.id ? { ...d, at_other_terminal: !p.at_other_terminal } : d));
       await load();
     } catch (e) {
@@ -1202,9 +1370,11 @@ export default function VesselsPage() {
   };
 
   const remove = async (p: Placement) => {
+    const snap = snapshotNow();
     try {
       await api.deletePlacement(p.id);
       setDetail(null);
+      pushHistory(snap, `удаление «${p.vessel}»`);
       setSaved("постановка удалена");
       window.setTimeout(() => setSaved(""), 6000);
       await load();
@@ -1384,6 +1554,28 @@ export default function VesselsPage() {
             {busy ? "Загрузка…" : "Обновить"}
           </button>
           {canEdit && (
+            <>
+              <button
+                className="btn btn-mini btn-ghost px-2"
+                data-undo
+                disabled={!past.length || busy}
+                title={past.length ? `Отменить: ${past[past.length - 1].label} (Ctrl+Z)` : "Отменять нечего: правок за этот период ещё нет"}
+                onClick={() => void undo()}
+              >
+                ↶ Отменить
+              </button>
+              <button
+                className="btn btn-mini btn-ghost px-2"
+                data-redo
+                disabled={!future.length || busy}
+                title={future.length ? `Вернуть: ${future[future.length - 1].label} (Ctrl+Y)` : "Возвращать нечего"}
+                onClick={() => void redo()}
+              >
+                ↷ Вперёд
+              </button>
+            </>
+          )}
+          {canEdit && (
             <button className="btn btn-mini btn-primary" onClick={openCreate} data-admin-action="new-placement">
               Новая постановка
             </button>
@@ -1437,7 +1629,13 @@ export default function VesselsPage() {
         )}
 
         {/* Сетка: горизонтальная прокрутка обязательна — месяц это 124 слота */}
-        <div ref={gridRef} className="mt-4 overflow-auto max-h-[68vh] border vp-frame rounded-md" data-vp-grid>
+        <div
+          ref={gridRef}
+          className="mt-4 overflow-auto max-h-[68vh] border vp-frame rounded-md"
+          data-vp-grid
+          // масштаб подписей на полосах: A−/A+ в меню по правой кнопке (vp.labelFs)
+          style={{ "--vp-lfs": String(labelFs / LABEL_FS_DEFAULT) } as React.CSSProperties}
+        >
           <div style={{ width: gridWidth }} className="relative" data-vp-print>
             {/* шапка: сутки + подписи слотов */}
             <div className="flex sticky top-0 z-20 bg-white/90 backdrop-blur border-b-2 vp-frame-strong">
@@ -1530,7 +1728,7 @@ export default function VesselsPage() {
                           return (
                             <button
                               key={p.id}
-                              className={`rounded-md px-2 py-1 text-left text-[11px] text-white shadow-sm hover:brightness-110 focus:outline-none focus:ring-2 focus:ring-brand-sky ${canDrag ? "cursor-move touch-none" : ""} ${dragging ? "z-40 ring-2 ring-brand-sky" : ""}`}
+                              className={`rounded-md px-2 py-1 text-left text-white shadow-sm hover:brightness-110 focus:outline-none focus:ring-2 focus:ring-brand-sky ${canDrag ? "cursor-move touch-none" : ""} ${dragging ? "z-40 ring-2 ring-brand-sky" : ""}`}
                               style={{
                                 width: 148,
                                 background: `linear-gradient(180deg, ${color}f0, ${color}cc)`,
@@ -1553,14 +1751,13 @@ export default function VesselsPage() {
                               // на мобильном его заменяет открытая панель деталей
                               onMouseEnter={() => setHoverId(p.id)}
                               onMouseLeave={() => setHoverId((id) => (id === p.id ? null : id))}
-                              onContextMenu={
-                                canDrag
-                                  ? (e) => {
-                                      e.preventDefault();
-                                      setMenu({ x: e.clientX, y: e.clientY, p });
-                                    }
-                                  : undefined
-                              }
+                              // правая кнопка — меню; доступно и тем, у кого нет прав на
+                              // перемещение: в меню их кнопки скрыты, но размер подписей
+                              // попросить может любой
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                setMenu({ x: e.clientX, y: e.clientY, p });
+                              }}
                               onPointerDown={canDrag ? (e) => startDrag(e, p) : undefined}
                               onPointerMove={canDrag ? (e) => moveDrag(e, p) : undefined}
                               onPointerUp={canDrag ? () => endDrag(p) : undefined}
@@ -1573,7 +1770,7 @@ export default function VesselsPage() {
                               data-chain-focus={ring ? "1" : "0"}
                             >
                               <span className="block truncate">{p.vessel}</span>
-                              <span className="block truncate text-[10px] opacity-85">
+                              <span className="block truncate vp-bar-sub opacity-85">
                                 {[p.volume, p.cargo].filter(Boolean).join(" · ") || "ждёт"}
                               </span>
                             </button>
@@ -1665,7 +1862,11 @@ export default function VesselsPage() {
                     {/* Чужие корпуса на этих метрах. Причал отдаёт соседу часть
                         своей стенки — фронт обязан показывать занятые метры и у
                         хозяина, и у гостя: иначе два борта встанут в одни и те же
-                        10 метров, потому что у каждого «свои» были свободны. */}
+                        10 метров, потому что у каждого «свои» были свободны. Но
+                        кусок корпуса на чужих метрах рисуют не штриховкой, а
+                        продолжением той же полосы: та же заливка, тот же градиент
+                        всего корпуса и та же скруглённость — судно, носом или
+                        хвостом вышедшее за свой причал, должно быть одним целым. */}
                     {foreignOf.map(({ p, from: mFrom, to: mTo, side }) => {
                       const d = displayed(p);
                       const geo = d ? barGeometry(d, from, totalSlots) : null;
@@ -1674,27 +1875,48 @@ export default function VesselsPage() {
                       const top = (Math.max(0, mFrom) / M_PER_CELL) * cellH;
                       const bottom = ((mTo == null ? cells * M_PER_CELL : Math.min(mTo, cells * M_PER_CELL))) / M_PER_CELL * cellH;
                       if (bottom - top < 2) return null;
+                      // кусок — «окно» в один градиент на весь корпус: вертикальное
+                      // смещение считается от носа судна, а не от своей высоты
+                      const hullOff = spillHullOffset(p, berths, berth.id, side, cellH);
+                      const hullH = p.length_m == null ? 0 : (p.length_m / M_PER_CELL) * cellH;
+                      // шов между блоками (2 px рамки причала над стыком) корпус не
+                      // должен перерезать: закрываем его тенью того же цвета, не
+                      // трогая геометрию куска — QA меряет его по реальным метрам
+                      const atSeam = side === "stern" ? top < 0.5 : bottom > cells * cellH - 0.5;
                       return (
                         <div
-                          key={`spill-${p.id}`}
-                          className="pointer-events-none absolute overflow-hidden rounded-sm vp-spill"
+                          key={`spill-${p.id}-${side}`}
+                          className="pointer-events-none absolute overflow-hidden rounded-md"
                           style={{
                             left: geo.left * slotW,
-                            width: geo.width * slotW - 1.5,
+                            width: geo.width * slotW - 3,
                             top,
                             height: bottom - top,
-                            background: `repeating-linear-gradient(135deg, ${color}66 0 4px, ${color}22 4px 8px)`,
-                            borderColor: color,
+                            background: `linear-gradient(180deg, ${color}f0, ${color}cc)`,
+                            ...(hullH > 0 && hullOff != null
+                              ? { backgroundSize: `100% ${hullH}px`, backgroundPosition: `0 ${-hullOff}px` }
+                              : {}),
+                            ...(atSeam
+                              ? { boxShadow: side === "stern" ? `0 -2px 0 0 ${color}e8` : `0 2px 0 0 ${color}e8` }
+                              : {}),
+                            borderLeft: geo.clippedStart
+                              ? "3px dotted rgba(255,255,255,.85)"
+                              : "3px solid rgba(0,0,0,.18)",
+                            // углы со стороны своего блока судна прямые: там корпус
+                            // продолжается, а не кончается
+                            ...(side === "stern"
+                              ? { borderTopLeftRadius: 0, borderTopRightRadius: 0 }
+                              : { borderBottomLeftRadius: 0, borderBottomRightRadius: 0 }),
                           }}
                           title={`«${p.vessel}» стоит корпусом на этом причале: ${Math.round(mFrom)}–${mTo == null ? "конец" : Math.round(mTo)} м заняты`}
                           data-spill={p.id}
                         >
-                          {/* Подпись та же, что печатает лист: без неё штриховка
-                              выглядит случайным пятном, и у окна приходится
-                              угадывать, чей это борт и сколько метров */}
+                          {/* подпись осталась: по сплошной заливке диспетчер обязан
+                              видеть, чей это борт и сколько метров занято */}
                           {bottom - top >= 14 && geo.width * slotW >= 110 && (
                             <span
-                              className="absolute left-1 top-0 block max-w-[calc(100%-6px)] truncate text-[10px] font-semibold leading-[14px] text-ink-900"
+                              className="absolute left-1 top-0 block max-w-[calc(100%-6px)] truncate vp-bar-sub font-semibold leading-[1.2]"
+                              style={{ color: textColorOn(color) }}
                               data-spill-label={p.id}
                             >
                               {side === "bow" ? "нос" : "хвост"} «{p.vessel}» ·{" "}
@@ -1714,16 +1936,34 @@ export default function VesselsPage() {
                       const dragging = drag?.id === p.id;
                       // За свой блок полоса не заходит ни снизу, ни сверху: метры выше
                       // начала шкалы лежат у причала выше по фронту, ниже конца — у
-                      // следующего, и там они уже нарисованы штриховкой чужого корпуса.
-                      // Иначе одна и та же часть борта показалась бы дважды — полосой
-                      // поверх чужого блока и штриховкой в нём. Пока тянут (dragging),
-                      // не ограничиваем: корпус обязан идти за курсором через границу.
+                      // следующего, и их куски уже нарисованы там. Кусок на чужих
+                      // метрах — продолжение того же корпуса, а не отдельная метка:
+                      // заливка у него одна на весь корпус — тот же вертикальный
+                      // градиент, что у полосы (см. spillHullOffset), а шов между
+                      // блоками закрыт тенью того же цвета. Иначе один и тот же борт
+                      // показался бы дважды, да ещё и разным узором. Пока тянут
+                      // (dragging), не ограничиваем: корпус обязан идти за курсором
+                      // через границу.
+                      const ownLenM = berth.length_m ?? UNKNOWN_BERTH_M;
+                      const fromM = p.offset_m ?? 0;
+                      const spillsBow = !dragging && fromM < 0;
+                      const spillsStern =
+                        !dragging && p.length_m != null && fromM + p.length_m > ownLenM;
+                      // градиент считается на весь корпус, полоса лишь показывает
+                      // занятый им срез
+                      const hullH = Number.isFinite(v.height) && v.height > 0 ? v.height : 0;
+                      const hullY0 = fromM < 0 ? (-fromM / M_PER_CELL) * cellH : 0;
                       const topPx = dragging ? v.top : Math.max(0, v.top);
+                      // там, где корпус продолжается в соседний блок, не оставляем
+                      // пиксельного зазора: полоса врастает в свой кусок вплотную к
+                      // границе, а запас остаётся только с дальнего конца
                       const height = Math.max(
                         10,
                         (dragging
                           ? Math.min(v.height, cells * cellH - v.top)
-                          : Math.min(v.top + v.height, cells * cellH) - topPx) - 2,
+                          : Math.min(v.top + v.height, cells * cellH) - topPx) -
+                          2 +
+                          (spillsBow || spillsStern ? 1 : 0),
                       );
                       const canDrag = wysiwyg && canEdit && !busy;
                       const ring = ringOf.get(p.id); // обводка, если это цепочка под курсором
@@ -1760,14 +2000,23 @@ export default function VesselsPage() {
                       return (
                         <button
                           key={p.id}
-                          className={`absolute rounded-md text-left text-[11px] px-1.5 text-white shadow-sm hover:brightness-110 focus:outline-none focus:ring-2 focus:ring-brand-sky ${canDrag ? "cursor-move touch-none" : ""} ${dragging ? "z-40 ring-2 ring-brand-sky" : ""}`}
+                          className={`absolute rounded-md text-left px-1.5 text-white shadow-sm hover:brightness-110 focus:outline-none focus:ring-2 focus:ring-brand-sky ${canDrag ? "cursor-move touch-none" : ""} ${dragging ? "z-40 ring-2 ring-brand-sky" : ""}`}
                           style={{
                             left,
                             width,
-                            top: topPx + 1,
+                            top: topPx + (spillsBow ? 0 : 1),
                             height,
                             transform: shiftX || shiftY ? `translate(${shiftX}px, ${shiftY}px)` : undefined,
                             background: `linear-gradient(180deg, ${color}f0, ${color}cc)`,
+                            // один градиент на весь корпус: кусок в чужом блоке
+                            // продолжает именно его, а не начинает новый узор
+                            ...(hullH > 0 && !dragging
+                              ? { backgroundSize: `100% ${hullH}px`, backgroundPosition: `0 ${-hullY0}px` }
+                              : {}),
+                            // углы со стороны соседа прямые: там корпус продолжается,
+                            // скругление открыло бы вырез прямо на границе причалов
+                            ...(spillsBow ? { borderTopLeftRadius: 0, borderTopRightRadius: 0 } : {}),
+                            ...(spillsStern ? { borderBottomLeftRadius: 0, borderBottomRightRadius: 0 } : {}),
                             color: textColorOn(color),
                             borderLeft: geo.clippedStart ? "3px dotted rgba(255,255,255,.85)" : "3px solid rgba(0,0,0,.18)",
                             // копия после перешвартовки: пунктирная рамка и полупрозрачность
@@ -1788,14 +2037,12 @@ export default function VesselsPage() {
                           }}
                           onMouseEnter={() => setHoverId(p.id)}
                           onMouseLeave={() => setHoverId((id) => (id === p.id ? null : id))}
-                          onContextMenu={
-                            canDrag
-                              ? (e) => {
-                                  e.preventDefault();
-                                  setMenu({ x: e.clientX, y: e.clientY, p });
-                                }
-                              : undefined
-                          }
+                          // правая кнопка — меню даже без прав на перемещение:
+                          // кнопки правок в меню скрыты, но размер подписей доступен
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            setMenu({ x: e.clientX, y: e.clientY, p });
+                          }}
                           onPointerDown={canDrag ? (e) => startDrag(e, p) : undefined}
                           onPointerMove={canDrag ? (e) => moveDrag(e, p) : undefined}
                           onPointerUp={canDrag ? () => endDrag(p) : undefined}
@@ -1812,11 +2059,11 @@ export default function VesselsPage() {
                         >
                           <span className="block truncate">{p.vessel}</span>
                           {height >= 24 ? (
-                            <span className="block truncate text-[10px] opacity-85">
+                            <span className="block truncate vp-bar-sub opacity-85">
                               {[p.volume, p.length_m ? `${p.length_m} м` : null].filter(Boolean).join(" · ")}
                             </span>
                           ) : null}
-                          {geo.clippedEnd ? <span className="block text-[10px]">…</span> : null}
+                          {geo.clippedEnd ? <span className="block vp-bar-sub">…</span> : null}
                           {edgeHandles(p, canDrag, height)}
                         </button>
                       );
@@ -1925,40 +2172,74 @@ export default function VesselsPage() {
             data-vp-menu
           >
             <div className="px-3 py-1 text-[11px] uppercase tracking-wide text-ink-400">{menu.p.vessel}</div>
-            <button
-              className="block w-full px-3 py-1.5 text-left hover:bg-ink-800/5"
-              data-reberthing
-              onClick={() => {
-                const m = menu;
-                setMenu(null);
-                startReberthing(m.p, { clientX: m.x, clientY: m.y });
-              }}
-            >
-              ⇄ Временное перемещение мышью
-              <span className="block text-[10px] text-ink-400">полупрозрачная копия едет за курсором, стрелка — от оригинала; точный срок — в карточке судна</span>
-            </button>
-            <button
-              className="block w-full px-3 py-1.5 text-left hover:bg-ink-800/5"
-              data-toggle-terminal
-              onClick={() => {
-                const m = menu;
-                setMenu(null);
-                void toggleTerminal(m.p);
-              }}
-            >
-              {menu.p.at_other_terminal ? "⚪ Снять красную рамку" : "🔴 На другом терминале"}
-              <span className="block text-[10px] text-ink-400">рамка: судно сейчас на чужом терминале, без неё — в проливе</span>
-            </button>
+            {canEdit && (
+              <>
+                <button
+                  className="block w-full px-3 py-1.5 text-left hover:bg-ink-800/5"
+                  data-reberthing
+                  onClick={() => {
+                    const m = menu;
+                    setMenu(null);
+                    startReberthing(m.p, { clientX: m.x, clientY: m.y });
+                  }}
+                >
+                  ⇄ Временное перемещение мышью
+                  <span className="block text-[10px] text-ink-400">полупрозрачная копия едет за курсором, стрелка — от оригинала; точный срок — в карточке судна</span>
+                </button>
+                <button
+                  className="block w-full px-3 py-1.5 text-left hover:bg-ink-800/5"
+                  data-toggle-terminal
+                  onClick={() => {
+                    const m = menu;
+                    setMenu(null);
+                    void toggleTerminal(m.p);
+                  }}
+                >
+                  {menu.p.at_other_terminal ? "⚪ Снять красную рамку" : "🔴 На другом терминале"}
+                  <span className="block text-[10px] text-ink-400">рамка: судно сейчас на чужом терминале, без неё — в проливе</span>
+                </button>
+              </>
+            )}
+            <div className="my-1 border-t border-ink-700/30" />
+            {/* размер подписей — правая кнопка по судну: диспетчеру не нужно
+                тыкать в админку, чтобы разобрать мелкий текст на узкой полосе; 
+                масштаб общий для всего плана и переживает перезагрузку */}
+            <div className="flex items-center gap-2 px-3 py-1 text-[11px] text-ink-400">
+              <span>Размер подписей</span>
+              <button
+                className="btn btn-mini btn-ghost px-1.5"
+                data-label-fs-minus
+                disabled={labelFs <= LABEL_FS_MIN}
+                onClick={() => bumpLabelFs(-1)}
+              >
+                A−
+              </button>
+              <span className="num w-10 text-center text-ink-900" data-label-fs>{labelFs} px</span>
+              <button
+                className="btn btn-mini btn-ghost px-1.5"
+                data-label-fs-plus
+                disabled={labelFs >= LABEL_FS_MAX}
+                onClick={() => bumpLabelFs(1)}
+              >
+                A+
+              </button>
+            </div>
+            <p className="px-3 pb-1 text-[10px] text-ink-400">
+              масштаб подписей на всех полосах плана; значение сохраняется в браузере
+            </p>
           </div>
         </div>,
         document.body,
       ) : null}
 
-        <p className="mt-3 text-[11px] text-ink-400 no-print">
+        <p className="mt-3 text-[11px] text-ink-400 no-print" data-vp-legend>
           Пунктирный край — постановка началась раньше выбранного периода. Пунктирная рамка и полупрозрачность —
           запланированная перестановка: стрелка ведёт от оригинала, а когда её дата наступает, судно
           автоматически передвигается по стрелке (копия становится обычной постановкой). Красная рамка — судно
           сейчас на другом терминале (без рамки — в проливе). Клик по полосе — подробности, правка и удаление.
+          Правая кнопка — меню: временное перемещение, отметка терминала и размер подписей (A−/A+).
+          Кнопки ↶/↷ (Ctrl+Z / Ctrl+Y) отменяют и возвращают последние правки плана, до 10 действий.
+          Корпус, вышедший за свой причал, — сплошное продолжение той же полосы, метры соседа под ним заняты.
         </p>
         <p className="mt-1 text-[11px] text-ink-400 no-print" data-arrows-legend>
           Стрелка перешвартовки: кружок — откуда судно уходит, наконечник — куда. Подпись у

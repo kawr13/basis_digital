@@ -510,3 +510,51 @@ export function foreignSpills(
   }
   return all;
 }
+/* ------------------------------------------------------------------ */
+
+/**
+ * Смещение корпуса для куска на чужом причале в пикселях от начала корпуса.
+ *
+ * Корпус красится одним вертикальным градиентом сверху вниз; кусок, лежащий в
+ * блоке соседа, обязан продолжить этот градиент, а не начинать новый — иначе на
+ * стыке причалов диспетчер видит горизонтальный рубец, будто судно собрано из
+ * двух половинок. Возвращает расстояние от «нос» корпуса до верха данного куска
+ * (в px) либо null, если длина не задана. Порядок сегментов — тот же, что у
+ * `spillSegments`, которую рисуют эти же куски.
+ */
+export function spillHullOffset(
+  p: Pick<Placement, "berth_id" | "offset_m" | "length_m" | "spill_berth_id">,
+  berths: Berth[],
+  berthId: number,
+  side: SpillSide,
+  cellH: number,
+): number | null {
+  const own = berths.find((b) => b.id === p.berth_id);
+  const len = p.length_m;
+  if (!own?.length_m || len == null) return null;
+  const off = p.offset_m ?? 0;
+  const segs = spillSegments(p, berths);
+  if (side === "stern") {
+    // хвостовой корпус начинается там, где кончается свой причал: в метрах от
+    // носа это (ownLen − offset); дальше каждый сосед принимает по полной своей
+    // длине, прежде чем очередь дойдёт до следующего
+    let cum = own.length_m - off;
+    for (const s of segs) {
+      if (s.side !== "stern") continue;
+      if (s.berthId === berthId) return (cum / M_PER_CELL) * cellH;
+      cum += (s.to ?? 0) - s.from;
+    }
+  } else {
+    // нос лежит «до» начала своего причала: первый посещённый причал принимает
+    // последние метры носового отрезка [0..back], следующий — ещё выше к носу
+    const back = Math.max(-off, 0);
+    let cum = 0;
+    for (const s of segs) {
+      if (s.side !== "bow") continue;
+      cum += (s.to ?? 0) - s.from;
+      if (s.berthId === berthId) return ((back - cum) / M_PER_CELL) * cellH;
+    }
+  }
+  return null;
+}
+
